@@ -1,5 +1,6 @@
 import os
 import csv
+import math
 import time
 import platform
 import cv2
@@ -11,6 +12,7 @@ import bisindo_engine
 
 CLASSES = ['A', 'C', 'L', 'U', 'V', 'M', 'N', 'T']
 SAMPLES_PER_CLASS = 150
+COUNTDOWN_SECONDS = 3
 LANDMARKER_PATH = "models/hand_landmarker.task"
 
 HAND_CONNECTIONS = [
@@ -76,10 +78,11 @@ rows = []
 class_idx = 0
 collected = 0
 recording = False
+countdown_end = None
 last_ts = 0
 
 print(f"Rust Engine aktif | Output: {OUTPUT_CSV}")
-print("Bentuk huruf di depan dada, lalu tekan SPASI untuk merekam.")
+print(f"Bentuk huruf di depan dada, lalu tekan SPASI untuk merekam (countdown {COUNTDOWN_SECONDS} detik).")
 
 try:
     while cap.isOpened() and class_idx < len(CLASSES):
@@ -104,6 +107,15 @@ try:
         if result.hand_landmarks:
             draw_hands(frame, result.hand_landmarks)
 
+        countdown_remaining = None
+        if countdown_end is not None:
+            remaining = countdown_end - time.perf_counter()
+            if remaining <= 0:
+                countdown_end = None
+                recording = True
+            else:
+                countdown_remaining = math.ceil(remaining)
+
         target_label = CLASSES[class_idx]
         if recording and (left_pts is not None or right_pts is not None):
             feats = bisindo_engine.extract_features(left_pts, right_pts)
@@ -111,13 +123,27 @@ try:
             collected += 1
             if collected >= SAMPLES_PER_CLASS:
                 recording = False
+                countdown_end = None
                 collected = 0
                 class_idx += 1
 
         cv2.rectangle(frame, (0, 0), (640, 72), (20, 20, 20), -1)
         if class_idx < len(CLASSES):
-            status = "MEREKAM..." if recording else "SIAP (Tekan SPASI)"
-            color = (0, 120, 255) if recording else (0, 255, 120)
+            if countdown_remaining is not None:
+                status = f"MULAI DALAM {countdown_remaining}..."
+                color = (0, 255, 255)
+                cd_text = str(countdown_remaining)
+                (tw, th), _ = cv2.getTextSize(cd_text, cv2.FONT_HERSHEY_SIMPLEX, 4.0, 8)
+                cx = (640 - tw) // 2
+                cy = 72 + (360 - 72 + th) // 2
+                cv2.putText(frame, cd_text, (cx, cy), cv2.FONT_HERSHEY_SIMPLEX, 4.0, (0, 0, 0), 14)
+                cv2.putText(frame, cd_text, (cx, cy), cv2.FONT_HERSHEY_SIMPLEX, 4.0, (0, 255, 255), 8)
+            elif recording:
+                status = "MEREKAM..."
+                color = (0, 120, 255)
+            else:
+                status = "SIAP (Tekan SPASI)"
+                color = (0, 255, 120)
             cv2.putText(frame, f"Target: {CLASSES[class_idx]} [{collected}/{SAMPLES_PER_CLASS}] - {status}",
                         (12, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.72, color, 2)
             cv2.putText(frame, "SPASI: Rekam/Pause | R: Ulang huruf ini | Q: Keluar",
@@ -126,11 +152,17 @@ try:
         cv2.imshow("BISINDO Data Recorder (Rust Engine)", frame)
         key = cv2.waitKey(1) & 0xFF
         if key == ord(' '):
-            recording = not recording
+            if recording:
+                recording = False
+            elif countdown_end is not None:
+                countdown_end = None
+            else:
+                countdown_end = time.perf_counter() + COUNTDOWN_SECONDS
         elif key == ord('r') and class_idx < len(CLASSES):
             rows = [r for r in rows if r[0] != CLASSES[class_idx]]
             collected = 0
             recording = False
+            countdown_end = None
         elif key == ord('q'):
             break
 finally:
