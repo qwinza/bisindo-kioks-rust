@@ -1,8 +1,9 @@
 import os
 import csv
-import math
 import time
+import string
 import platform
+from collections import defaultdict
 import cv2
 import numpy as np
 import mediapipe as mp
@@ -10,9 +11,8 @@ from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 import bisindo_engine
 
-CLASSES = ['A', 'C', 'L', 'U', 'V', 'M', 'N', 'T']
-SAMPLES_PER_CLASS = 150
-COUNTDOWN_SECONDS = 3
+ALL_CLASSES = list(string.ascii_uppercase)  # A - Z (26 huruf)
+SAMPLES_PER_CLASS = 120                     # ~6-8 detik per huruf (cukup dengan augmentasi)
 LANDMARKER_PATH = "models/hand_landmarker.task"
 
 HAND_CONNECTIONS = [
@@ -22,11 +22,49 @@ HAND_CONNECTIONS = [
 ]
 GAMMA_LUT = np.array([((i / 255.0) ** (1.0 / 1.6)) * 255 for i in range(256)], dtype=np.uint8)
 
-recorder_name = input("Masukkan nama perekam (contoh: budi): ").strip().lower().replace(" ", "_") or "user"
-cam_input = input("Index kamera (Enter untuk 0, MacBook dengan OBS coba 1): ").strip()
+# 1. Setup perekam & cek progres CSV lama
+recorder_name = input("Masukkan nama perekam (contoh: faris / el): ").strip().lower().replace(" ", "_") or "user"
+cam_input = input("Index kamera (Enter untuk 0, MacBook dgn OBS coba 1): ").strip()
 CAMERA_INDEX = int(cam_input) if cam_input.isdigit() else 0
 OUTPUT_CSV = f"data/dataset_{recorder_name}.csv"
 
+existing_data = defaultdict(list)
+if os.path.exists(OUTPUT_CSV):
+    with open(OUTPUT_CSV, "r") as f:
+        reader = csv.reader(f)
+        next(reader, None)
+        for row in reader:
+            if row:
+                existing_data[row[0]].append(row)
+
+already_done = sorted(existing_data.keys())
+missing_classes = [c for c in ALL_CLASSES if c not in existing_data]
+
+if already_done:
+    print(f"\nFile {OUTPUT_CSV} ditemukan!")
+    print(f"Sudah terekam ({len(already_done)}): {', '.join(already_done)}")
+    print(f"Belum terekam ({len(missing_classes)}): {', '.join(missing_classes) if missing_classes else 'Lengkap A-Z'}")
+
+print("\nPilih mode rekaman:")
+print("1. Lanjutkan huruf yang belum terekam (A-Z)")
+print("2. Rekam huruf tertentu saja (contoh: J,M,N,Z)")
+print("3. Rekam ulang semua A-Z dari awal")
+mode = input("Pilihan [1/2/3] (Enter = 1): ").strip() or "1"
+
+if mode == "1":
+    target_classes = missing_classes if missing_classes else ALL_CLASSES
+elif mode == "2":
+    raw = input("Masukkan huruf dipisah koma (contoh: B,D,E,F): ").upper()
+    target_classes = [c.strip() for c in raw.split(",") if c.strip() in ALL_CLASSES]
+    if not target_classes:
+        raise ValueError("Tidak ada huruf valid A-Z yang dimasukkan.")
+else:
+    existing_data.clear()
+    target_classes = ALL_CLASSES
+
+print(f"\nTarget sesi ini ({len(target_classes)} huruf): {', '.join(target_classes)}")
+
+# 2. Setup MediaPipe Mode VIDEO
 base_options = python.BaseOptions(model_asset_path=LANDMARKER_PATH)
 options = vision.HandLandmarkerOptions(
     base_options=base_options,
@@ -71,21 +109,19 @@ else:
     cap = cv2.VideoCapture(CAMERA_INDEX)
 
 if not cap.isOpened():
-    raise RuntimeError(f"Webcam index {CAMERA_INDEX} gagal dibuka. Coba index lain (0 atau 1).")
+    raise RuntimeError(f"Webcam index {CAMERA_INDEX} gagal dibuka.")
 
 os.makedirs("data", exist_ok=True)
-rows = []
+current_rows = []
+completed_new = {}
 class_idx = 0
-collected = 0
 recording = False
-countdown_end = None
 last_ts = 0
 
-print(f"Rust Engine aktif | Output: {OUTPUT_CSV}")
-print(f"Bentuk huruf di depan dada, lalu tekan SPASI untuk merekam (countdown {COUNTDOWN_SECONDS} detik).")
+print("Kontrol: [SPASI] Rekam/Pause | [R] Ulang huruf ini | [S] Lewati | [Q] Simpan progres & keluar")
 
 try:
-    while cap.isOpened() and class_idx < len(CLASSES):
+    while cap.isOpened() and class_idx < len(target_classes):
         ret, frame = cap.read()
         if not ret:
             break
@@ -107,72 +143,64 @@ try:
         if result.hand_landmarks:
             draw_hands(frame, result.hand_landmarks)
 
-        countdown_remaining = None
-        if countdown_end is not None:
-            remaining = countdown_end - time.perf_counter()
-            if remaining <= 0:
-                countdown_end = None
-                recording = True
-            else:
-                countdown_remaining = math.ceil(remaining)
-
-        target_label = CLASSES[class_idx]
+        target_label = target_classes[class_idx]
         if recording and (left_pts is not None or right_pts is not None):
             feats = bisindo_engine.extract_features(left_pts, right_pts)
-            rows.append([target_label] + feats)
-            collected += 1
-            if collected >= SAMPLES_PER_CLASS:
+            current_rows.append([target_label] + feats)
+            if len(current_rows) >= SAMPLES_PER_CLASS:
+                completed_new[target_label] = current_rows
+                current_rows = []
                 recording = False
-                countdown_end = None
-                collected = 0
                 class_idx += 1
 
-        cv2.rectangle(frame, (0, 0), (640, 72), (20, 20, 20), -1)
-        if class_idx < len(CLASSES):
-            if countdown_remaining is not None:
-                status = f"MULAI DALAM {countdown_remaining}..."
-                color = (0, 255, 255)
-                cd_text = str(countdown_remaining)
-                (tw, th), _ = cv2.getTextSize(cd_text, cv2.FONT_HERSHEY_SIMPLEX, 4.0, 8)
-                cx = (640 - tw) // 2
-                cy = 72 + (360 - 72 + th) // 2
-                cv2.putText(frame, cd_text, (cx, cy), cv2.FONT_HERSHEY_SIMPLEX, 4.0, (0, 0, 0), 14)
-                cv2.putText(frame, cd_text, (cx, cy), cv2.FONT_HERSHEY_SIMPLEX, 4.0, (0, 255, 255), 8)
-            elif recording:
-                status = "MEREKAM..."
-                color = (0, 120, 255)
-            else:
-                status = "SIAP (Tekan SPASI)"
-                color = (0, 255, 120)
-            cv2.putText(frame, f"Target: {CLASSES[class_idx]} [{collected}/{SAMPLES_PER_CLASS}] - {status}",
-                        (12, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.72, color, 2)
-            cv2.putText(frame, "SPASI: Rekam/Pause | R: Ulang huruf ini | Q: Keluar",
-                        (12, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (210, 210, 210), 1)
+        # UI Header
+        cv2.rectangle(frame, (0, 0), (640, 74), (20, 20, 20), -1)
+        if class_idx < len(target_classes):
+            status = "MEREKAM..." if recording else "SIAP (SPASI)"
+            color = (0, 120, 255) if recording else (0, 255, 120)
+            cv2.putText(
+                frame,
+                f"Huruf {target_classes[class_idx]} ({class_idx+1}/{len(target_classes)}) | [{len(current_rows)}/{SAMPLES_PER_CLASS}] {status}",
+                (12, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2
+            )
+            cv2.putText(
+                frame,
+                "SPASI: Rekam/Pause | R: Ulang | S: Lewati | Q: Simpan & Keluar",
+                (12, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (210, 210, 210), 1
+            )
 
-        cv2.imshow("BISINDO Data Recorder (Rust Engine)", frame)
+        cv2.imshow("BISINDO A-Z Recorder (Rust Engine)", frame)
         key = cv2.waitKey(1) & 0xFF
         if key == ord(' '):
-            if recording:
-                recording = False
-            elif countdown_end is not None:
-                countdown_end = None
-            else:
-                countdown_end = time.perf_counter() + COUNTDOWN_SECONDS
-        elif key == ord('r') and class_idx < len(CLASSES):
-            rows = [r for r in rows if r[0] != CLASSES[class_idx]]
-            collected = 0
+            recording = not recording
+        elif key == ord('r'):
+            current_rows = []
             recording = False
-            countdown_end = None
+        elif key == ord('s'):
+            current_rows = []
+            recording = False
+            class_idx += 1
         elif key == ord('q'):
             break
 finally:
     cap.release()
     cv2.destroyAllWindows()
 
-if rows:
+# Gabungkan data lama + huruf baru yang sudah selesai direkam penuh
+if completed_new:
+    for lbl, rows in completed_new.items():
+        existing_data[lbl] = rows
+
     header = ["label"] + [f"f{i}" for i in range(122)]
+    total_saved = 0
     with open(OUTPUT_CSV, "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(header)
-        writer.writerows(rows)
-    print(f"Tersimpan {len(rows)} sampel ke {OUTPUT_CSV}")
+        for lbl in sorted(existing_data.keys()):
+            writer.writerows(existing_data[lbl])
+            total_saved += len(existing_data[lbl])
+
+    print(f"Tersimpan {total_saved} sampel ({len(existing_data)} huruf) ke {OUTPUT_CSV}")
+    print(f"Huruf baru selesai di sesi ini: {', '.join(sorted(completed_new.keys()))}")
+else:
+    print("Tidak ada huruf baru yang selesai direkam penuh. File tidak diubah.")
