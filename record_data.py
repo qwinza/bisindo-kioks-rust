@@ -1,6 +1,7 @@
 import os
 import csv
 import time
+import math
 import string
 import platform
 from collections import defaultdict
@@ -13,6 +14,7 @@ import bisindo_engine
 
 ALL_CLASSES = list(string.ascii_uppercase)  # A - Z (26 huruf)
 SAMPLES_PER_CLASS = 120                     # ~6-8 detik per huruf (cukup dengan augmentasi)
+COUNTDOWN_SECONDS = 3                       # Timer sebelum mulai merekam (persiapan 2 tangan)
 LANDMARKER_PATH = "models/hand_landmarker.task"
 
 HAND_CONNECTIONS = [
@@ -116,9 +118,10 @@ current_rows = []
 completed_new = {}
 class_idx = 0
 recording = False
+countdown_end = None
 last_ts = 0
 
-print("Kontrol: [SPASI] Rekam/Pause | [R] Ulang huruf ini | [S] Lewati | [Q] Simpan progres & keluar")
+print("Kontrol: [SPASI] Mulai timer 3 dtk / Pause | [R] Ulang huruf ini | [S] Lewati | [Q] Simpan progres & keluar")
 
 try:
     while cap.isOpened() and class_idx < len(target_classes):
@@ -131,7 +134,8 @@ try:
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         detect_rgb = cv2.LUT(rgb, GAMMA_LUT) if rgb.mean() < 100 else rgb
 
-        ts = int(time.perf_counter() * 1000)
+        now = time.perf_counter()
+        ts = int(now * 1000)
         if ts <= last_ts:
             ts = last_ts + 1
         last_ts = ts
@@ -143,6 +147,15 @@ try:
         if result.hand_landmarks:
             draw_hands(frame, result.hand_landmarks)
 
+        countdown_sec = 0
+        if countdown_end is not None:
+            remaining = countdown_end - now
+            if remaining <= 0:
+                countdown_end = None
+                recording = True
+            else:
+                countdown_sec = max(1, math.ceil(remaining))
+
         target_label = target_classes[class_idx]
         if recording and (left_pts is not None or right_pts is not None):
             feats = bisindo_engine.extract_features(left_pts, right_pts)
@@ -151,13 +164,21 @@ try:
                 completed_new[target_label] = current_rows
                 current_rows = []
                 recording = False
+                countdown_end = None
                 class_idx += 1
 
         # UI Header
         cv2.rectangle(frame, (0, 0), (640, 74), (20, 20, 20), -1)
         if class_idx < len(target_classes):
-            status = "MEREKAM..." if recording else "SIAP (SPASI)"
-            color = (0, 120, 255) if recording else (0, 255, 120)
+            if countdown_sec > 0:
+                status = f"TIMER {countdown_sec}..."
+                color = (0, 220, 255)
+            elif recording:
+                status = "MEREKAM..."
+                color = (0, 120, 255)
+            else:
+                status = "SIAP (SPASI)"
+                color = (0, 255, 120)
             cv2.putText(
                 frame,
                 f"Huruf {target_classes[class_idx]} ({class_idx+1}/{len(target_classes)}) | [{len(current_rows)}/{SAMPLES_PER_CLASS}] {status}",
@@ -165,20 +186,43 @@ try:
             )
             cv2.putText(
                 frame,
-                "SPASI: Rekam/Pause | R: Ulang | S: Lewati | Q: Simpan & Keluar",
+                "SPASI: Timer 3s/Pause | R: Ulang | S: Lewati | Q: Simpan & Keluar",
                 (12, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (210, 210, 210), 1
             )
+
+            if countdown_sec > 0:
+                cd_text = str(countdown_sec)
+                cd_font = cv2.FONT_HERSHEY_SIMPLEX
+                (tw, th), _ = cv2.getTextSize(cd_text, cd_font, 4.0, 10)
+                tx = (frame.shape[1] - tw) // 2
+                ty = (frame.shape[0] + th) // 2 + 20
+                cv2.putText(frame, cd_text, (tx, ty), cd_font, 4.0, (0, 0, 0), 16, cv2.LINE_AA)
+                cv2.putText(frame, cd_text, (tx, ty), cd_font, 4.0, (0, 220, 255), 8, cv2.LINE_AA)
+
+                hint = "Siapkan tangan..."
+                (hw, _), _ = cv2.getTextSize(hint, cd_font, 0.8, 2)
+                hx = (frame.shape[1] - hw) // 2
+                hy = ty + 40
+                cv2.putText(frame, hint, (hx, hy), cd_font, 0.8, (0, 0, 0), 5, cv2.LINE_AA)
+                cv2.putText(frame, hint, (hx, hy), cd_font, 0.8, (255, 255, 255), 2, cv2.LINE_AA)
 
         cv2.imshow("BISINDO A-Z Recorder (Rust Engine)", frame)
         key = cv2.waitKey(1) & 0xFF
         if key == ord(' '):
-            recording = not recording
+            if recording:
+                recording = False
+            elif countdown_end is not None:
+                countdown_end = None
+            else:
+                countdown_end = time.perf_counter() + COUNTDOWN_SECONDS
         elif key == ord('r'):
             current_rows = []
             recording = False
+            countdown_end = None
         elif key == ord('s'):
             current_rows = []
             recording = False
+            countdown_end = None
             class_idx += 1
         elif key == ord('q'):
             break
