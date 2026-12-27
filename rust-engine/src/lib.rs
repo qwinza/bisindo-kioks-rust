@@ -1,10 +1,13 @@
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tract_onnx::prelude::*;
 
 const FEATURE_DIM: usize = 122;
+const TRAIL_MAX_POINTS: usize = 24;
+const TRAIL_MAX_AGE_MS: u128 = 1100;
+const DYNAMIC_HOLD_MS: u64 = 850;
 
 const ANGLE_TRIPLETS: [(usize, usize, usize); 15] = [
     (0, 1, 2), (1, 2, 3), (2, 3, 4),         // Ibu jari
@@ -16,6 +19,121 @@ const ANGLE_TRIPLETS: [(usize, usize, usize); 15] = [
 
 type RunnableModel =
     SimplePlan<TypedFact, Box<dyn TypedOp>, Graph<TypedFact, Box<dyn TypedOp>>>;
+
+#[inline]
+fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
+    (a.0 - b.0).hypot(a.1 - b.1)
+}
+
+/// Cek pose kelingking terangkat sendiri (kandidat I / J)
+fn is_pinky_only(pts: &[(f32, f32)]) -> bool {
+    let w = pts[0];
+    let pinky_ext = dist(w, pts[20]) > dist(w, pts[18]) * 1.12;
+    let index_fold = dist(w, pts[8]) < dist(w, pts[6]) * 1.18;
+    let middle_fold = dist(w, pts[12]) < dist(w, pts[10]) * 1.18;
+    let ring_fold = dist(w, pts[16]) < dist(w, pts[14]) * 1.18;
+    pinky_ext && index_fold && middle_fold && ring_fold
+}
+
+/// Cek pose telunjuk terangkat sendiri (kandidat Z dinamis)
+fn is_index_only(pts: &[(f32, f32)]) -> bool {
+    let w = pts[0];
+    let index_ext = dist(w, pts[8]) > dist(w, pts[6]) * 1.12;
+    let middle_fold = dist(w, pts[12]) < dist(w, pts[10]) * 1.18;
+    let ring_fold = dist(w, pts[16]) < dist(w, pts[14]) * 1.18;
+    let pinky_fold = dist(w, pts[20]) < dist(w, pts[18]) * 1.18;
+    index_ext && middle_fold && ring_fold && pinky_fold
+}
+
+/// Deteksi trajektori kait huruf 'J': turun vertikal lalu melengkung ke samping (kiri/kanan)
+fn detect_j_trajectory(trail: &VecDeque<(f32, f32, Instant)>) -> bool {
+    if trail.len() < 6 {
+        return false;
+    }
+    let start = trail.front().unwrap();
+    let end = trail.back().unwrap();
+
+    // Cari titik terendah di layar (y terbesar karena sumbu Y mengarah ke bawah)
+    let mut low_idx = 0;
+    for (i, pt) in trail.iter().enumerate() {
+        if pt.1 > trail[low_idx].1 {
+            low_idx = i;
+        }
+    }
+    if low_idx < 2 {
+        return false;
+    }
+
+    let low = trail[low_idx];
+    let dy_down = low.1 - start.1;
+    let dx_total = (end.0 - start.0).abs();
+    let dx_hook = (end.0 - low.0).abs();
+    let dy_up_flick = low.1 - end.1;
+
+    // Wajib turun jelas (>= 8% tinggi layar), lalu melengkung ke samping (bukan sekadar menurunkan tangan lurus)
+    dy_down >= 0.08
+        && dx_total >= 0.055
+        && dx_total >= dy_down * 0.30
+        && (dy_up_flick >= 0.012 || dx_hook >= 0.04)
+}
+
+/// Deteksi trajektori zig-zag 3 segmen huruf 'Z': mendatar -> serong turun berbalik -> mendatar
+fn detect_z_trajectory(trail: &VecDeque<(f32, f32, Instant)>) -> bool {
+    let n = trail.len();
+    if n < 9 {
+        return false;
+    }
+    let start = trail[0];
+    let end = trail[n - 1];
+    if end.1 - start.1 < 0.07 {
+        return false;
+    }
+
+    for i in 2..(n - 4) {
+        let p1 = trail[i];
+        let dx1 = p1.0 - start.0;
+        let dy1 = (p1.1 - start.1).abs();
+        if dx1.abs() < 0.05 || dy1 > dx1.abs() * 0.75 {
+            continue;
+        }
+
+        for j in (i + 2)..(n - 2) {
+            let p2 = trail[j];
+            let dx2 = p2.0 - p1.0;
+            let dy2 = p2.1 - p1.1;
+            if dx1 * dx2 >= 0.0 || dx2.abs() < 0.05 || dy2 < 0.05 {
+                continue;
+            }
+
+            let dx3 = end.0 - p2.0;
+            let dy3 = (end.1 - p2.1).abs();
+            if dx1 * dx3 > 0.0 && dx3.abs() >= 0.045 && dy3 <= dx3.abs() * 0.85 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn recent_displacement(trail: &VecDeque<(f32, f32, Instant)>) -> f32 {
+    let n = trail.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let a = trail[n - 3];
+    let b = trail[n - 1];
+    (b.0 - a.0).hypot(b.1 - a.1)
+}
+
+fn prune_trail(trail: &mut VecDeque<(f32, f32, Instant)>, now: Instant) {
+    while let Some(&(_, _, ts)) = trail.front() {
+        if now.duration_since(ts).as_millis() > TRAIL_MAX_AGE_MS || trail.len() > TRAIL_MAX_POINTS {
+            trail.pop_front();
+        } else {
+            break;
+        }
+    }
+}
 
 fn normalize_hand(pts: &[(f32, f32)]) -> PyResult<([f32; 42], [f32; 15], (f32, f32), f32)> {
     if pts.len() != 21 {
@@ -51,6 +169,7 @@ fn normalize_hand(pts: &[(f32, f32)]) -> PyResult<([f32; 42], [f32; 15], (f32, f
 }
 
 #[pyfunction]
+#[pyo3(signature = (left_hand=None, right_hand=None))]
 fn extract_features(
     left_hand: Option<Vec<(f32, f32)>>,
     right_hand: Option<Vec<(f32, f32)>>,
@@ -90,7 +209,6 @@ fn extract_features(
         let dy_w = (rw.1 - lw.1) / ref_scale;
         let d_w = dx_w.hypot(dy_w);
 
-        // Relasi ujung telunjuk kanan (8) ke pangkal jari tengah kiri (9)
         let dx_p = (r_pts[8].0 - l_pts[9].0) / ref_scale;
         let dy_p = (r_pts[8].1 - l_pts[9].1) / ref_scale;
         let d_p = dx_p.hypot(dy_p);
@@ -122,6 +240,35 @@ struct BisindoEngine {
     stable_count: usize,
     last_spoken_label: String,
     last_spoken_at: Option<Instant>,
+    // State trajectory tracker dinamis (J & Z)
+    pinky_trail: VecDeque<(f32, f32, Instant)>,
+    index_trail: VecDeque<(f32, f32, Instant)>,
+    dynamic_hold: Option<(String, Instant)>,
+}
+
+impl BisindoEngine {
+    fn trigger_dynamic(&mut self, label: &str, now: Instant, infer_ms: f64) -> (String, f32, f64, bool) {
+        self.pinky_trail.clear();
+        self.index_trail.clear();
+        self.prob_window.clear();
+        self.stable_count = 0;
+        self.last_candidate.clear();
+
+        let label_str = label.to_string();
+        self.dynamic_hold = Some((label_str.clone(), now + Duration::from_millis(DYNAMIC_HOLD_MS)));
+
+        let cooldown_ok = match self.last_spoken_at {
+            None => true,
+            Some(prev) => now.duration_since(prev).as_secs_f64() >= self.cooldown_sec,
+        };
+        let should_speak = label_str != self.last_spoken_label || cooldown_ok;
+        if should_speak {
+            self.last_spoken_label = label_str.clone();
+            self.last_spoken_at = Some(now);
+        }
+
+        (label_str, 0.99, infer_ms, should_speak)
+    }
 }
 
 #[pymethods]
@@ -158,6 +305,9 @@ impl BisindoEngine {
             stable_count: 0,
             last_spoken_label: String::new(),
             last_spoken_at: None,
+            pinky_trail: VecDeque::with_capacity(TRAIL_MAX_POINTS),
+            index_trail: VecDeque::with_capacity(TRAIL_MAX_POINTS),
+            dynamic_hold: None,
         })
     }
 
@@ -180,23 +330,83 @@ impl BisindoEngine {
         Ok(view.iter().copied().collect())
     }
 
+    #[pyo3(signature = (left_hand=None, right_hand=None))]
     fn predict_step(
         &mut self,
         left_hand: Option<Vec<(f32, f32)>>,
         right_hand: Option<Vec<(f32, f32)>>,
     ) -> PyResult<(String, f32, f64, bool)> {
+        let now = Instant::now();
+
+        // Tahan tampilan huruf dinamis (J / Z) sebentar agar terbaca jelas di UI
+        if let Some((ref held_label, until)) = self.dynamic_hold {
+            if now < until {
+                return Ok((held_label.clone(), 0.99, 0.0, false));
+            } else {
+                self.dynamic_hold = None;
+            }
+        }
+
         if left_hand.is_none() && right_hand.is_none() {
             self.prob_window.clear();
+            self.pinky_trail.clear();
+            self.index_trail.clear();
             self.stable_count = 0;
             self.last_candidate.clear();
             return Ok(("Netral".to_string(), 1.0, 0.0, false));
         }
+
+        // Ambil info kinematika tangan tunggal sebelum ownership dipindah ke extract_features
+        let single_hand_info = match (left_hand.as_deref(), right_hand.as_deref()) {
+            (Some(pts), None) | (None, Some(pts)) if pts.len() == 21 => Some((
+                pts[20],
+                pts[8],
+                is_pinky_only(pts),
+                is_index_only(pts),
+            )),
+            _ => None,
+        };
 
         let t0 = Instant::now();
         let feats = extract_features(left_hand, right_hand)?;
         let probs = self.predict_raw(feats)?;
         let infer_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
+        // Cek label teratas frame saat ini
+        let (raw_idx, &raw_conf) = probs
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .unwrap();
+        let raw_label = self.classes[raw_idx].as_str();
+
+        // Update jejak trajektori dinamis untuk J dan Z
+        if let Some((pinky_tip, index_tip, pinky_only, index_only)) = single_hand_info {
+            if pinky_only || (raw_label == "I" && raw_conf >= 0.45) {
+                self.pinky_trail.push_back((pinky_tip.0, pinky_tip.1, now));
+                prune_trail(&mut self.pinky_trail, now);
+                if detect_j_trajectory(&self.pinky_trail) {
+                    return Ok(self.trigger_dynamic("J", now, infer_ms));
+                }
+            } else {
+                self.pinky_trail.clear();
+            }
+
+            if index_only {
+                self.index_trail.push_back((index_tip.0, index_tip.1, now));
+                prune_trail(&mut self.index_trail, now);
+                if detect_z_trajectory(&self.index_trail) {
+                    return Ok(self.trigger_dynamic("Z", now, infer_ms));
+                }
+            } else {
+                self.index_trail.clear();
+            }
+        } else {
+            self.pinky_trail.clear();
+            self.index_trail.clear();
+        }
+
+        // Smoothing probabilitas untuk huruf statis
         if self.prob_window.len() == self.window_size {
             self.prob_window.pop_front();
         }
@@ -223,6 +433,13 @@ impl BisindoEngine {
         }
 
         let label = self.classes[best_idx].clone();
+
+        // Cegah 'I' terpicu prematur saat kelingking sedang bergerak menggambar 'J'
+        if label == "I" && recent_displacement(&self.pinky_trail) > 0.032 {
+            self.stable_count = 0;
+            return Ok(("...".to_string(), best_conf, infer_ms, false));
+        }
+
         if label == self.last_candidate {
             self.stable_count += 1;
         } else {
@@ -230,7 +447,6 @@ impl BisindoEngine {
             self.stable_count = 1;
         }
 
-        let now = Instant::now();
         let cooldown_ok = match self.last_spoken_at {
             None => true,
             Some(prev) => now.duration_since(prev).as_secs_f64() >= self.cooldown_sec,
