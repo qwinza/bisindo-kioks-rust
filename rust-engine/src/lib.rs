@@ -464,9 +464,299 @@ impl BisindoEngine {
     }
 }
 
+// ================= MODE KATA DINAMIS (20 FRAME x 35 FITUR = 700) =================
+const WORD_FRAME_DIM: usize = 35;
+const WORD_SEQ_LEN: usize = 20;
+const WORD_INPUT_DIM: usize = WORD_FRAME_DIM * WORD_SEQ_LEN;
+const FINGERTIPS: [usize; 5] = [4, 8, 12, 16, 20];
+
+fn pack_word_hand(pts: &[(f32, f32)]) -> PyResult<([f32; 16], (f32, f32), f32)> {
+    if pts.len() != 21 {
+        return Err(PyValueError::new_err("Setiap tangan wajib memiliki 21 landmark"));
+    }
+    let (wx, wy) = pts[0];
+    let (px, py) = pts[9]; // Tengah telapak (Middle MCP)
+    let mut scale: f32 = 1e-6;
+    for &(x, y) in pts {
+        let d = (x - wx).hypot(y - wy);
+        if d > scale {
+            scale = d;
+        }
+    }
+
+    let mut out = [0.0f32; 16];
+    // Posisi global di layar (membedakan dahi / mulut / dagu / dada)
+    out[0] = wx;
+    out[1] = wy;
+    out[2] = px;
+    out[3] = py;
+    // Bentuk jari ringkas: 5 ujung jari relatif ke pergelangan
+    for (i, &tip) in FINGERTIPS.iter().enumerate() {
+        out[4 + i * 2] = (pts[tip].0 - wx) / scale;
+        out[5 + i * 2] = (pts[tip].1 - wy) / scale;
+    }
+    out[14] = scale; // Ukuran relatif (mendeteksi gerakan maju/mundur ke kamera)
+    out[15] = 1.0;   // Flag tangan terdeteksi
+    Ok((out, (wx, wy), scale))
+}
+
+fn extract_word_frame_arr(
+    left_hand: Option<&[(f32, f32)]>,
+    right_hand: Option<&[(f32, f32)]>,
+) -> PyResult<[f32; WORD_FRAME_DIM]> {
+    let mut out = [0.0f32; WORD_FRAME_DIM];
+    let mut l_meta: Option<((f32, f32), f32)> = None;
+    let mut r_meta: Option<((f32, f32), f32)> = None;
+
+    if let Some(pts) = left_hand {
+        let (packed, w, s) = pack_word_hand(pts)?;
+        out[0..16].copy_from_slice(&packed);
+        l_meta = Some((w, s));
+    }
+    if let Some(pts) = right_hand {
+        let (packed, w, s) = pack_word_hand(pts)?;
+        out[16..32].copy_from_slice(&packed);
+        r_meta = Some((w, s));
+    }
+    if let (Some((lw, ls)), Some((rw, rs))) = (l_meta, r_meta) {
+        let ref_scale = ls.max(rs).max(1e-6);
+        let dx = (rw.0 - lw.0) / ref_scale;
+        let dy = (rw.1 - lw.1) / ref_scale;
+        out[32] = dx;
+        out[33] = dy;
+        out[34] = dx.hypot(dy);
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (left_hand=None, right_hand=None))]
+fn extract_word_frame(
+    left_hand: Option<Vec<(f32, f32)>>,
+    right_hand: Option<Vec<(f32, f32)>>,
+) -> PyResult<Vec<f32>> {
+    let arr = extract_word_frame_arr(left_hand.as_deref(), right_hand.as_deref())?;
+    Ok(arr.to_vec())
+}
+
+#[pyclass(unsendable)]
+struct BisindoWordEngine {
+    model: RunnableModel,
+    classes: Vec<String>,
+    buffer: VecDeque<(Instant, [f32; WORD_FRAME_DIM])>,
+    window_ms: u128,
+    min_span_ms: u128,
+    prob_window: VecDeque<Vec<f32>>,
+    smooth_size: usize,
+    conf_threshold: f32,
+    stable_frames: usize,
+    cooldown_sec: f64,
+    empty_frames: usize,
+    last_candidate: String,
+    stable_count: usize,
+    last_spoken_label: String,
+    last_spoken_at: Option<Instant>,
+}
+
+#[pymethods]
+impl BisindoWordEngine {
+    #[new]
+    #[pyo3(signature = (model_path, classes, window_ms=1200, conf_threshold=0.75, stable_frames=3, cooldown_sec=1.8))]
+    fn new(
+        model_path: &str,
+        classes: Vec<String>,
+        window_ms: u64,
+        conf_threshold: f32,
+        stable_frames: usize,
+        cooldown_sec: f64,
+    ) -> PyResult<Self> {
+        let model = tract_onnx::onnx()
+            .model_for_path(model_path)
+            .map_err(|e| PyRuntimeError::new_err(format!("Gagal memuat ONNX Kata: {e}")))?
+            .with_input_fact(0, f32::fact([1, WORD_INPUT_DIM]).into())
+            .map_err(|e| PyRuntimeError::new_err(format!("Input fact error: {e}")))?
+            .into_optimized()
+            .map_err(|e| PyRuntimeError::new_err(format!("Optimize error: {e}")))?
+            .into_runnable()
+            .map_err(|e| PyRuntimeError::new_err(format!("Runnable error: {e}")))?;
+
+        Ok(Self {
+            model,
+            classes,
+            buffer: VecDeque::with_capacity(48),
+            window_ms: window_ms as u128,
+            min_span_ms: ((window_ms as f64) * 0.60) as u128,
+            prob_window: VecDeque::with_capacity(4),
+            smooth_size: 4,
+            conf_threshold,
+            stable_frames: stable_frames.max(1),
+            cooldown_sec,
+            empty_frames: 0,
+            last_candidate: String::new(),
+            stable_count: 0,
+            last_spoken_label: String::new(),
+            last_spoken_at: None,
+        })
+    }
+
+    fn reset(&mut self) {
+        self.buffer.clear();
+        self.prob_window.clear();
+        self.empty_frames = 0;
+        self.stable_count = 0;
+        self.last_candidate.clear();
+    }
+
+    fn predict_raw(&self, features: Vec<f32>) -> PyResult<Vec<f32>> {
+        if features.len() != WORD_INPUT_DIM {
+            return Err(PyValueError::new_err(format!(
+                "Harus {WORD_INPUT_DIM} fitur, diterima {}",
+                features.len()
+            )));
+        }
+        let arr = tract_ndarray::Array2::from_shape_vec((1, WORD_INPUT_DIM), features)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let out = self
+            .model
+            .run(tvec!(arr.into_tensor().into()))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let view = out[0]
+            .to_array_view::<f32>()
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(view.iter().copied().collect())
+    }
+
+    #[pyo3(signature = (left_hand=None, right_hand=None))]
+    fn predict_step(
+        &mut self,
+        left_hand: Option<Vec<(f32, f32)>>,
+        right_hand: Option<Vec<(f32, f32)>>,
+    ) -> PyResult<(String, f32, f64, bool)> {
+        let now = Instant::now();
+
+        if left_hand.is_none() && right_hand.is_none() {
+            self.empty_frames += 1;
+            // Toleransi 5 frame putus sesaat agar gerakan cepat tidak ter-reset
+            if self.empty_frames >= 6 {
+                self.reset();
+                return Ok(("Netral".to_string(), 1.0, 0.0, false));
+            }
+            return Ok(("...".to_string(), 0.0, 0.0, false));
+        }
+        self.empty_frames = 0;
+
+        let frame_feat = extract_word_frame_arr(left_hand.as_deref(), right_hand.as_deref())?;
+        self.buffer.push_back((now, frame_feat));
+        while let Some(&(ts, _)) = self.buffer.front() {
+            if now.duration_since(ts).as_millis() > self.window_ms {
+                self.buffer.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        if self.buffer.len() < 8 {
+            return Ok(("...".to_string(), 0.0, 0.0, false));
+        }
+        let t_first = self.buffer.front().unwrap().0;
+        let span_ms = now.duration_since(t_first).as_millis();
+        if span_ms < self.min_span_ms {
+            return Ok(("...".to_string(), 0.0, 0.0, false));
+        }
+
+        // Resampling berbasis waktu ke tepat 20 frame (kebal beda FPS antar laptop)
+        let t0 = Instant::now();
+        let total_s = self
+            .buffer
+            .back()
+            .unwrap()
+            .0
+            .duration_since(t_first)
+            .as_secs_f64()
+            .max(1e-6);
+
+        let mut flat = Vec::with_capacity(WORD_INPUT_DIM);
+        for k in 0..WORD_SEQ_LEN {
+            let target_s = (k as f64 / (WORD_SEQ_LEN - 1) as f64) * total_s;
+            let mut best_idx = 0usize;
+            let mut best_diff = f64::MAX;
+            for (i, (ts, _)) in self.buffer.iter().enumerate() {
+                let diff = (ts.duration_since(t_first).as_secs_f64() - target_s).abs();
+                if diff < best_diff {
+                    best_diff = diff;
+                    best_idx = i;
+                }
+            }
+            flat.extend_from_slice(&self.buffer[best_idx].1);
+        }
+
+        let probs = self.predict_raw(flat)?;
+        let infer_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        if self.prob_window.len() == self.smooth_size {
+            self.prob_window.pop_front();
+        }
+        self.prob_window.push_back(probs);
+
+        let num_classes = self.classes.len();
+        let mut avg = vec![0.0f32; num_classes];
+        let n = self.prob_window.len() as f32;
+        for p in &self.prob_window {
+            for i in 0..num_classes {
+                avg[i] += p[i] / n;
+            }
+        }
+
+        let (best_idx, &best_conf) = avg
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .unwrap();
+
+        if best_conf < self.conf_threshold {
+            self.stable_count = 0;
+            return Ok(("...".to_string(), best_conf, infer_ms, false));
+        }
+
+        let label = self.classes[best_idx].clone();
+        if label == "DIAM" {
+            self.stable_count = 0;
+            return Ok(("DIAM".to_string(), best_conf, infer_ms, false));
+        }
+
+        if label == self.last_candidate {
+            self.stable_count += 1;
+        } else {
+            self.last_candidate = label.clone();
+            self.stable_count = 1;
+        }
+
+        let cooldown_ok = match self.last_spoken_at {
+            None => true,
+            Some(prev) => now.duration_since(prev).as_secs_f64() >= self.cooldown_sec,
+        };
+
+        let should_commit = self.stable_count >= self.stable_frames
+            && (label != self.last_spoken_label || cooldown_ok);
+
+        if should_commit {
+            self.last_spoken_label = label.clone();
+            self.last_spoken_at = Some(now);
+            // Kosongkan buffer setelah kata terkunci agar siap menerima kata berikutnya
+            self.reset();
+        }
+
+        Ok((label, best_conf, infer_ms, should_commit))
+    }
+}
+
+
 #[pymodule]
 fn bisindo_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(extract_features, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_word_frame, m)?)?;
     m.add_class::<BisindoEngine>()?;
+    m.add_class::<BisindoWordEngine>()?;
     Ok(())
 }
+
