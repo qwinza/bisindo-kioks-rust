@@ -1,5 +1,6 @@
 import os
 import csv
+import math
 import time
 import platform
 from collections import defaultdict
@@ -15,9 +16,27 @@ ALL_WORDS = [
     "TERIMA_KASIH", "MAAF", "TOLONG", "MAKAN", "MINUM",
     "YA", "TIDAK", "DIAM",
 ]
-CLIPS_PER_WORD = 25          # 25 klip x 2 orang = 50 klip asli (+ augmentasi 8x = ~400 klip/kata)
-CLIP_DURATION_SEC = 1.2      # Durasi 1 gerakan kata
-PREP_DURATION_SEC = 0.6      # Jeda persiapan sebelum klip dimulai
+
+# Panduan singkat di layar (sesuaikan jika referensi BISINDO tim berbeda)
+WORD_GUIDES = {
+    "HALO": "Lambaikan telapak tangan terbuka ke kiri-kanan di samping bahu.",
+    "APA_KABAR": "Kepal/tekuk tangan lalu buka telapak di depan dada (sesuai acuan).",
+    "NAMA": "Ketuk atau geser jari telunjuk & tengah kedua tangan di depan dada.",
+    "SAYA": "Telapak tangan atau telunjuk menunjuk/menempel ke tengah dada sendiri.",
+    "KAMU": "Arahkan telunjuk atau telapak tangan lurus ke depan (ke arah kamera).",
+    "TERIMA_KASIH": "Sentuh dagu dengan ujung jari, lalu gerakan telapak terbuka ke depan.",
+    "MAAF": "Tempelkan telapak tangan di dada/pipi atau gerakan memutar (sesuai acuan).",
+    "TOLONG": "Satukan atau kepal tangan di telapak satunya lalu angkat ke depan.",
+    "MAKAN": "Kuncupkan jari lalu gerakan menuju mulut 1-2 kali.",
+    "MINUM": "Bentuk tangan seperti memegang gelas lalu miringkan ke arah mulut.",
+    "YA": "Kepalan tangan di depan dada lalu anggukkan pergelangan ke bawah.",
+    "TIDAK": "Arahkan jari ke depan/samping lalu kibaskan menolak.",
+    "DIAM": "Tangan santai, turun, atau gerak biasa (bukan isyarat kata aktif).",
+}
+
+CLIPS_PER_WORD = 25          # 25 klip per kata
+PREP_DURATION_SEC = 2.0      # Hitung mundur 2 -> 1 sebelum mulai rekam
+CLIP_DURATION_SEC = 2.0      # Durasi 1 gerakan kata (harus sama dgn WORD_WINDOW_MS di app_kiosk.py)
 SEQ_LEN = 20
 WORD_FRAME_DIM = 35
 LANDMARKER_PATH = "models/hand_landmarker.task"
@@ -66,6 +85,17 @@ def draw_hands(frame, hand_landmarks_list):
             cv2.line(frame, pts[s], pts[e], (0, 255, 180), 2)
         for x, y in pts:
             cv2.circle(frame, (x, y), 3, (255, 80, 0), -1)
+
+
+def draw_framing_guide(canvas):
+    """Kotak panduan agar wajah & dada masuk ke frame kamera."""
+    cv2.rectangle(canvas, (260, 142), (700, 526), (90, 175, 110), 1)
+    cv2.ellipse(canvas, (480, 245), (58, 72), 0, 0, 360, (90, 175, 110), 1)
+    cv2.putText(
+        canvas,
+        "Posisikan wajah & dada di dalam kotak ini",
+        (305, 514), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (120, 220, 140), 1
+    )
 
 
 recorder_name = input("Masukkan nama perekam (contoh: faris / el): ").strip().lower().replace(" ", "_") or "user"
@@ -137,7 +167,8 @@ state = "IDLE"  # IDLE -> PREP -> REC
 state_start = 0.0
 burst_mode = False
 clip_frames = []
-status_msg = "Tekan SPASI untuk rekam 1 klip, atau B untuk mode beruntun"
+status_msg = "Atur kamera agar wajah & dada terlihat, lalu tekan SPASI"
+status_col = (220, 220, 220)
 last_ts = 0
 
 try:
@@ -148,8 +179,10 @@ try:
 
         now = time.perf_counter()
         frame = cv2.flip(frame, 1)
-        frame = cv2.resize(frame, (640, 360))
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+        # Deteksi ringan di 640x360, tampilan lega di 960x540
+        small = cv2.resize(frame, (640, 360))
+        rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
         detect_rgb = cv2.LUT(rgb, GAMMA_LUT) if rgb.mean() < 100 else rgb
 
         ts = int(now * 1000)
@@ -161,17 +194,18 @@ try:
             mp.Image(image_format=mp.ImageFormat.SRGB, data=detect_rgb), ts
         )
         left_pts, right_pts = parse_hands(result)
-        if result.hand_landmarks:
-            draw_hands(frame, result.hand_landmarks)
 
         target_word = target_words[word_idx]
 
-        # State machine perekaman klip 1.2 detik
+        # State machine perekaman klip
         if state == "PREP":
-            if now - state_start >= PREP_DURATION_SEC:
+            elapsed_prep = now - state_start
+            if elapsed_prep >= PREP_DURATION_SEC:
                 state = "REC"
                 state_start = now
                 clip_frames = []
+                status_msg = "Lakukan gerakan dari awal sampai bar penuh!"
+                status_col = (120, 200, 255)
         elif state == "REC":
             elapsed = now - state_start
             if left_pts is not None or right_pts is not None:
@@ -183,8 +217,10 @@ try:
                     flat = resample_clip(clip_frames)
                     current_clips.append([target_word] + flat)
                     status_msg = f"Klip #{len(current_clips)} tersimpan ({len(clip_frames)} frame)"
+                    status_col = (100, 255, 140)
                 else:
-                    status_msg = "Tangan kurang terdeteksi (<8 frame), klip diabaikan!"
+                    status_msg = "Gagal: tangan tidak terlihat (<8 frame). Pastikan tangan di depan dada."
+                    status_col = (90, 120, 255)
 
                 if len(current_clips) >= CLIPS_PER_WORD:
                     completed_new[target_word] = current_clips
@@ -192,61 +228,93 @@ try:
                     word_idx += 1
                     state = "IDLE"
                     burst_mode = False
-                    status_msg = "Kata selesai! Siap lanjut kata berikutnya."
+                    status_msg = "Kata selesai! Siap lanjut ke kata berikutnya."
+                    status_col = (100, 255, 140)
                 elif burst_mode:
                     state = "PREP"
                     state_start = now
+                    status_msg = "Bersiap klip berikutnya..."
+                    status_col = (0, 220, 255)
                 else:
                     state = "IDLE"
 
-        # UI Header
-        cv2.rectangle(frame, (0, 0), (640, 88), (20, 20, 24), -1)
+        # Render UI 960x540
+        canvas = cv2.resize(frame, (960, 540))
+        if state != "REC":
+            draw_framing_guide(canvas)
+        if result.hand_landmarks:
+            draw_hands(canvas, result.hand_landmarks)
+
+        # Panel Header (tinggi 128 px)
+        cv2.rectangle(canvas, (0, 0), (960, 128), (20, 20, 24), -1)
         if word_idx < len(target_words):
+            guide_text = WORD_GUIDES.get(target_word, "Lakukan gerakan sesuai kesepakatan tim.")
+
             if state == "REC":
-                ratio = min(1.0, (now - state_start) / CLIP_DURATION_SEC)
-                cv2.rectangle(frame, (0, 82), (int(640 * ratio), 88), (0, 80, 255), -1)
-                badge, col = "MEREKAM GERAKAN!", (0, 100, 255)
+                elapsed = now - state_start
+                rem = max(0.0, CLIP_DURATION_SEC - elapsed)
+                ratio = min(1.0, elapsed / CLIP_DURATION_SEC)
+                cv2.rectangle(canvas, (0, 122), (int(960 * ratio), 128), (0, 80, 255), -1)
+                cv2.rectangle(canvas, (2, 2), (957, 537), (0, 80, 255), 5)
+                badge, col = f"MEREKAM! Sisa {rem:.1f} dtk", (0, 110, 255)
             elif state == "PREP":
-                badge, col = "SIAP...", (0, 220, 255)
+                rem_prep = max(0.0, PREP_DURATION_SEC - (now - state_start))
+                count_str = str(max(1, int(math.ceil(rem_prep))))
+                badge, col = f"BERSIAP... {count_str}", (0, 220, 255)
+                # Angka hitung mundur besar di tengah layar
+                cv2.putText(canvas, count_str, (448, 355), cv2.FONT_HERSHEY_SIMPLEX, 4.0, (0, 0, 0), 14)
+                cv2.putText(canvas, count_str, (448, 355), cv2.FONT_HERSHEY_SIMPLEX, 4.0, (0, 220, 255), 7)
             else:
                 badge, col = "SIAP (SPASI / B)", (0, 255, 130)
 
             burst_tag = " [BURST]" if burst_mode else ""
             cv2.putText(
-                frame,
-                f"Kata: {target_word} ({word_idx+1}/{len(target_words)}) [{len(current_clips)}/{CLIPS_PER_WORD}]{burst_tag}",
-                (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.62, col, 2
+                canvas,
+                f"Kata: {target_word.replace('_', ' ')} ({word_idx+1}/{len(target_words)}) [{len(current_clips)}/{CLIPS_PER_WORD}]{burst_tag}",
+                (18, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.72, col, 2
             )
             cv2.putText(
-                frame,
-                f"{badge} | {status_msg[:46]}",
-                (12, 54), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (235, 235, 235), 1
+                canvas,
+                f"Panduan: {guide_text}",
+                (18, 62), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (120, 235, 255), 1
             )
             cv2.putText(
-                frame,
-                "SPASI: 1 Klip | B: Burst ON/OFF | R: Ulang Kata | S: Lewati | Q: Simpan & Keluar",
-                (12, 74), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (175, 175, 175), 1
+                canvas,
+                f"{badge}  |  {status_msg}",
+                (18, 92), cv2.FONT_HERSHEY_SIMPLEX, 0.50, status_col, 1
+            )
+            cv2.putText(
+                canvas,
+                "SPASI: 1 Klip  |  B: Burst ON/OFF  |  R: Ulang Kata  |  S: Lewati  |  Q: Simpan & Keluar",
+                (18, 116), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (175, 175, 175), 1
             )
 
-        cv2.imshow("BISINDO Word Clip Recorder (Rust Engine)", frame)
+        cv2.imshow("BISINDO Word Clip Recorder (Rust Engine)", canvas)
         key = cv2.waitKey(1) & 0xFF
         if key == ord(' ') and state == "IDLE":
             state = "PREP"
             state_start = now
+            status_msg = "Bersiap melakukan gerakan..."
+            status_col = (0, 220, 255)
         elif key == ord('b'):
             burst_mode = not burst_mode
             if burst_mode and state == "IDLE":
                 state = "PREP"
                 state_start = now
+                status_msg = "Burst ON - bersiap klip berikutnya..."
+                status_col = (0, 220, 255)
         elif key == ord('r'):
             current_clips = []
             state = "IDLE"
             burst_mode = False
             status_msg = "Kata diulang dari 0."
+            status_col = (220, 220, 220)
         elif key == ord('s'):
             current_clips = []
             state = "IDLE"
             burst_mode = False
+            status_msg = "Kata dilewati."
+            status_col = (220, 220, 220)
             word_idx += 1
         elif key == ord('q'):
             break
