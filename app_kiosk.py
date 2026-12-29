@@ -100,26 +100,41 @@ class AsyncTTS:
         self.q.put(None)
 
 
+
 def open_camera(cam_index=None):
     os_name = platform.system()
-    candidates = [cam_index] if cam_index is not None else ([1, 0] if os_name == "Darwin" else [0, 1])
+
+    # Prioritaskan kamera eksternal (index 1)
+    candidates = [cam_index] if cam_index is not None else [1, 2, 0]
 
     for idx in candidates:
-        if os_name == "Darwin":
-            cap = cv2.VideoCapture(idx, cv2.CAP_AVFOUNDATION)
-        elif os_name == "Windows":
+        if os_name == "Windows":
             cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
+        elif os_name == "Darwin":
+            cap = cv2.VideoCapture(idx, cv2.CAP_AVFOUNDATION)
         else:
             cap = cv2.VideoCapture(idx)
 
         if cap.isOpened():
-            ret, _ = cap.read()
-            if ret:
-                print(f"Kamera terbuka di index {idx} ({os_name})")
-                return cap
-            cap.release()
+            # Atur resolusi kamera
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
 
-    raise RuntimeError(f"Webcam gagal dibuka (dicoba index {candidates}). Jalankan dengan --cam <index>.")
+            ret, frame = cap.read()
+
+            if ret and frame is not None:
+                print(f"[INFO] Kamera berhasil dibuka!")
+                print(f"[INFO] Camera Index: {idx}")
+                print(f"[INFO] Resolusi: {frame.shape[1]}x{frame.shape[0]}")
+
+                return cap
+
+        cap.release()
+
+    raise RuntimeError(
+        f"Kamera gagal dibuka. Index yang dicoba: {candidates}"
+    )
+
 
 
 def parse_hands(result):
